@@ -1,10 +1,9 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AutoToggle, Field, NumberField } from './Field';
 import { HexPreview } from './HexPreview';
 import { Ipv6Pdu, IPV6_HEADER_BYTES, type Ipv6PduFields } from '../core/ipv6';
 import {
-  applyIpv6NextHeaderChain,
-  concatenateIpv6Extensions,
+  applyJumboPayload,
   encodeAhExtension,
   encodeFragmentExtension,
   encodeGenericIpv6Extension,
@@ -14,6 +13,8 @@ import {
   IPV6_EXTENSION_KINDS,
   IPV6_EXTENSION_MAX_HEADERS,
   parseIpv6ExtensionChain,
+  readJumboPayloadOption,
+  stripJumboPayloadOption,
   validateIpv6ExtensionChain,
   type EncodedIpv6Extension,
   type Ipv6ExtensionKind,
@@ -184,6 +185,8 @@ function extensionEntryFromBytes(id: number, extension: EncodedIpv6Extension): E
 export interface Ipv6BuilderProps {
   /** When provided, the builder starts from this PDU instead of its defaults. */
   initialBytes?: Uint8Array;
+  /** Reports the live preview so the app can save the current PDU. */
+  onPreviewChange?: (bytes: Uint8Array, hasErrors: boolean, hex: string) => void;
 }
 
 /**
@@ -197,12 +200,22 @@ function createIpv6FormState(bytes: Uint8Array): Ipv6FormState {
   const knownNextHeader = IPV6_NEXT_HEADERS.some(
     (option) => option.value !== 'custom' && Number(option.value) === chain.finalNextHeader,
   );
+  const hasJumboOption = chain.extensions.some(
+    (extension) =>
+      extension.type === 0 && readJumboPayloadOption(extension.bytes.slice(2)) !== null,
+  );
+  // Keep jumbogram imports in auto Payload Length mode so the Jumbo option can
+  // be re-derived (and removed again) while the user edits the payload.
+  const isJumbogramImport =
+    pdu.payloadLength === 0 &&
+    hasJumboOption &&
+    bytes.length - IPV6_HEADER_BYTES > 0xffff;
 
   return {
     trafficClass: String(pdu.trafficClass),
     flowLabel: String(pdu.flowLabel),
-    payloadLength: String(pdu.payloadLength),
-    payloadLengthAuto: false,
+    payloadLength: isJumbogramImport ? '0' : String(pdu.payloadLength),
+    payloadLengthAuto: isJumbogramImport,
     nextHeaderChoice: knownNextHeader ? String(chain.finalNextHeader) : 'custom',
     nextHeaderCustom: String(chain.finalNextHeader),
     hopLimit: String(pdu.hopLimit),
@@ -372,6 +385,27 @@ function buildExtension(entry: ExtensionEntry): BuiltExtension {
   return { entry, encoded, errors };
 }
 
+/**
+ * Auto Payload Length mode owns the Jumbo Payload option. If an imported
+ * jumbogram is edited back under 65,535 bytes, remove the stale option instead
+ * of leaving an illegal jumbogram header behind.
+ */
+function stripStaleJumboOption(
+  extension: EncodedIpv6Extension,
+): EncodedIpv6Extension {
+  if (extension.type !== 0) {
+    return extension;
+  }
+
+  const options = extension.bytes.slice(2);
+  const stripped = stripJumboPayloadOption(options);
+  if (stripped.length === options.length) {
+    return extension;
+  }
+
+  return encodeGenericIpv6Extension(0, stripped);
+}
+
 function extensionHelp(kind: Ipv6ExtensionKind): string {
   switch (kind) {
     case 'hopByHop':
@@ -395,12 +429,13 @@ function extensionHelp(kind: Ipv6ExtensionKind): string {
   }
 }
 
-export function Ipv6Builder({ initialBytes }: Ipv6BuilderProps = {}) {
+export function Ipv6Builder({ initialBytes, onPreviewChange }: Ipv6BuilderProps = {}) {
   const [form, setForm] = useState<Ipv6FormState>(() =>
     initialBytes === undefined ? INITIAL_STATE : createIpv6FormState(initialBytes),
   );
   const [blurred, setBlurred] = useState<Record<string, boolean>>({});
   const [extensionTemplate, setExtensionTemplate] = useState<Ipv6ExtensionKind>('hopByHop');
+  const [jumboWarningDismissed, setJumboWarningDismissed] = useState(false);
   const nextExtensionId = useRef(form.extensions.length + 1);
 
   function markChanged(key: string) {
@@ -499,25 +534,56 @@ export function Ipv6Builder({ initialBytes }: Ipv6BuilderProps = {}) {
 
   const builtExtensions = form.extensions.map(buildExtension);
   const encodedExtensions = builtExtensions.map((built) => built.encoded);
-  const extensionBytes = concatenateIpv6Extensions(
-    applyIpv6NextHeaderChain(encodedExtensions, 0),
+  const baseExtensionLength = encodedExtensions.reduce(
+    (sum, extension) => sum + extension.bytes.length,
+    0,
   );
-  const extensionLength = extensionBytes.length;
-  const chainIssues = validateIpv6ExtensionChain(encodedExtensions);
+
+  const payloadParsed = parseHexBytes(form.payload, undefined, 'Payload');
+  const payloadBytes = payloadParsed.bytes;
+  const baseComputedPayloadLength = baseExtensionLength + payloadBytes.length;
+  const isJumbogram = form.payloadLengthAuto && baseComputedPayloadLength > 0xffff;
+
+  let jumboResult: ReturnType<typeof applyJumboPayload> | null = null;
+  let chainExtensions = encodedExtensions;
+
+  if (isJumbogram) {
+    // Two passes: the first learns the final chain length including the
+    // synthetic Hop-by-Hop header; the second stores that length in the option.
+    const provisional = applyJumboPayload(encodedExtensions, 0);
+    const provisionalLength =
+      provisional.extensions.reduce((sum, extension) => sum + extension.bytes.length, 0) +
+      payloadBytes.length;
+    jumboResult = applyJumboPayload(encodedExtensions, provisionalLength);
+    chainExtensions = jumboResult.extensions;
+  } else if (form.payloadLengthAuto) {
+    chainExtensions = encodedExtensions.map(stripStaleJumboOption);
+  }
+
+  const extensionLength = chainExtensions.reduce(
+    (sum, extension) => sum + extension.bytes.length,
+    0,
+  );
+  const computedPayloadLength = extensionLength + payloadBytes.length;
+  const chainIssues = validateIpv6ExtensionChain(chainExtensions);
   const chainErrors = chainIssues
     .filter((issue) => issue.severity === 'error')
     .map((issue) => issue.message);
 
-  const payloadParsed = parseHexBytes(form.payload, undefined, 'Payload');
-  const payloadBytes = payloadParsed.bytes;
-  const computedPayloadLength = extensionLength + payloadBytes.length;
+  useEffect(() => {
+    if (!isJumbogram) {
+      setJumboWarningDismissed(false);
+    }
+  }, [isJumbogram]);
 
   const payloadLengthFieldValue = form.payloadLengthAuto
-    ? String(computedPayloadLength)
+    ? isJumbogram
+      ? '0'
+      : String(computedPayloadLength)
     : form.payloadLength;
   const payloadLengthError = form.payloadLengthAuto
-    ? computedPayloadLength > 0xffff
-      ? `Extension headers + payload are ${computedPayloadLength} bytes; the field can hold at most 65535.`
+    ? isJumbogram && computedPayloadLength > 0xffffffff
+      ? `Jumbogram payload is ${computedPayloadLength} bytes; the 32-bit Jumbo Payload option can hold at most 4294967295.`
       : null
     : validateIntegerText(form.payloadLength, {
         min: 0,
@@ -572,13 +638,15 @@ export function Ipv6Builder({ initialBytes }: Ipv6BuilderProps = {}) {
     trafficClass: toClampedInteger(form.trafficClass, 0, 255, 0),
     flowLabel: toClampedInteger(form.flowLabel, 0, 0xfffff, 0),
     payloadLength: form.payloadLengthAuto
-      ? Math.min(computedPayloadLength, 0xffff)
+      ? isJumbogram
+        ? 0
+        : Math.min(computedPayloadLength, 0xffff)
       : toClampedInteger(form.payloadLength, 0, 0xffff, computedPayloadLength),
     nextHeader: finalNextHeader,
     hopLimit: toClampedInteger(form.hopLimit, 0, 255, 64),
     source: normalizeIpv6Hextets(sourceHextets),
     destination: normalizeIpv6Hextets(destinationHextets),
-    extensions: encodedExtensions,
+    extensions: chainExtensions,
     payload: payloadBytes,
   };
 
@@ -590,6 +658,7 @@ export function Ipv6Builder({ initialBytes }: Ipv6BuilderProps = {}) {
   const hasErrors =
     extensionErrors || Object.values(errors).some((error) => error !== null);
 
+  const hasFragmentHeader = chainExtensions.some((extension) => extension.type === 44);
   const warnings: string[] = [];
   if (payloadLengthWarning !== null) {
     warnings.push(payloadLengthWarning);
@@ -602,8 +671,20 @@ export function Ipv6Builder({ initialBytes }: Ipv6BuilderProps = {}) {
       'Hop-by-Hop Options should be the first extension header; routers process it before any other extension.',
     );
   }
+  if (jumboResult?.mergedIntoIndex != null && jumboResult.mergedIntoIndex !== 0) {
+    warnings.push(
+      'The automatic Jumbo Payload option was added to the existing Hop-by-Hop header, but that header is not first. Move it to the top so the jumbogram is processed correctly.',
+    );
+  }
 
-  const firstExtension = encodedExtensions[0];
+  const previewHex = bytesToHexStream(bytes);
+  useEffect(() => {
+    onPreviewChange?.(bytes, hasErrors, previewHex);
+    // previewHex is the stable representation of the freshly built bytes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [previewHex, hasErrors, onPreviewChange]);
+
+  const firstExtension = chainExtensions[0];
   const firstExtensionOption = IPV6_EXTENSION_KINDS.find(
     (option) => option.type === firstExtension?.type,
   );
@@ -861,6 +942,39 @@ export function Ipv6Builder({ initialBytes }: Ipv6BuilderProps = {}) {
   return (
     <div className="builder">
       <div className="builder__form">
+        {isJumbogram && !jumboWarningDismissed ? (
+          <div className="notice notice--info notice--dismissable" role="status">
+            <span>
+              <strong>IPv6 jumbogram (RFC 2675).</strong> Extension headers + payload total{' '}
+              {computedPayloadLength} bytes, so the Payload Length field is set to 0 and{' '}
+              {jumboResult?.added
+                ? 'a Hop-by-Hop Options header with the Jumbo Payload option was added as the first extension header.'
+                : 'the Jumbo Payload option was added to the existing Hop-by-Hop Options header.'}{' '}
+              <a
+                href="https://www.rfc-editor.org/rfc/rfc2675"
+                target="_blank"
+                rel="noreferrer noopener"
+              >
+                Read RFC 2675
+              </a>
+              .
+            </span>
+            <button
+              type="button"
+              className="notice__dismiss"
+              aria-label="Dismiss jumbogram notice"
+              onClick={() => setJumboWarningDismissed(true)}
+            >
+              &times;
+            </button>
+          </div>
+        ) : null}
+        {isJumbogram && hasFragmentHeader ? (
+          <p className="notice notice--warn" role="alert">
+            A Fragment header cannot be used with a jumbogram (RFC 2675). Remove the
+            Fragment header or reduce the payload to 65,535 bytes or less.
+          </p>
+        ) : null}
         <section className="card" aria-labelledby="ipv6-heading">
           <div className="card__head">
             <h2 id="ipv6-heading">IPv6 header</h2>
@@ -913,7 +1027,7 @@ export function Ipv6Builder({ initialBytes }: Ipv6BuilderProps = {}) {
                       payloadLengthAuto: checked,
                       payloadLength: checked
                         ? previous.payloadLength
-                        : String(computedPayloadLength),
+                        : String(Math.min(computedPayloadLength, 0xffff)),
                     }));
                     markChanged('payloadLength');
                   }}
@@ -928,7 +1042,9 @@ export function Ipv6Builder({ initialBytes }: Ipv6BuilderProps = {}) {
               blurred={form.payloadLengthAuto ? true : blurred.payloadLength}
               help={
                 form.payloadLengthAuto
-                  ? `${extensionLength}-byte extension chain + ${payloadBytes.length}-byte payload = ${computedPayloadLength} bytes.`
+                  ? isJumbogram
+                    ? `Field stays 0 for a jumbogram. ${extensionLength}-byte extension chain + ${payloadBytes.length}-byte payload = ${computedPayloadLength} bytes, carried by the Jumbo Payload option.`
+                    : `${extensionLength}-byte extension chain + ${payloadBytes.length}-byte payload = ${computedPayloadLength} bytes.`
                   : 'Manual 0-65535 value. It may differ from the built payload to create a broken PDU.'
               }
               onChange={(value) => setField('payloadLength', value)}
@@ -1033,7 +1149,7 @@ export function Ipv6Builder({ initialBytes }: Ipv6BuilderProps = {}) {
           <div className="card__head">
             <h2 id="ipv6-ext-heading">Extension headers</h2>
             <span className="meta">
-              {form.extensions.length} header{form.extensions.length === 1 ? '' : 's'} &middot;{' '}
+              {chainExtensions.length} header{chainExtensions.length === 1 ? '' : 's'} &middot;{' '}
               {extensionLength} bytes
             </span>
           </div>
@@ -1078,58 +1194,96 @@ export function Ipv6Builder({ initialBytes }: Ipv6BuilderProps = {}) {
               </p>
             ))}
 
-            {form.extensions.length === 0 ? (
+            {form.extensions.length === 0 && jumboResult?.added == null ? (
               <p className="empty-hint">
                 No extension headers. The base header points directly to the final next
                 header.
               </p>
             ) : (
               <div className="extension-list">
-                {builtExtensions.map((built, index) => (
-                  <div className="extension-card" key={built.entry.id}>
+                {jumboResult?.added ? (
+                  <div className="extension-card extension-card--auto">
                     <div className="extension-card__head">
                       <div className="extension-card__title-group">
-                        <span className="extension-card__title">
-                          {extensionTitle(built.entry.kind)}
-                        </span>
+                        <span className="extension-card__title">Jumbo Payload (auto)</span>
                         <span className="meta">
-                          type {built.encoded.type} &middot; {built.encoded.bytes.length} bytes
+                          Hop-by-Hop · type {jumboResult.added.type} ·{' '}
+                          {jumboResult.added.bytes.length} bytes
                         </span>
                       </div>
-                      <div className="extension-card__actions">
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          aria-label={`Move extension ${index + 1} up`}
-                          disabled={index === 0}
-                          onClick={() => moveExtension(index, -1)}
-                        >
-                          &uarr;
-                        </button>
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          aria-label={`Move extension ${index + 1} down`}
-                          disabled={index === form.extensions.length - 1}
-                          onClick={() => moveExtension(index, 1)}
-                        >
-                          &darr;
-                        </button>
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          aria-label={`Remove extension ${index + 1}`}
-                          onClick={() => removeExtension(built.entry.id)}
-                        >
-                          &times;
-                        </button>
-                      </div>
                     </div>
-                    <div className="extension-grid">
-                      {renderExtensionFields(built)}
-                    </div>
+                    <p className="field__help">
+                      Added automatically because the payload exceeds 65,535 bytes.
+                      Jumbo Payload option bytes:{' '}
+                      {bytesToHexStream(jumboResult.added.bytes.slice(2))}. Removed
+                      automatically when the payload returns to 65,535 bytes or less.
+                    </p>
                   </div>
-                ))}
+                ) : null}
+                {builtExtensions.map((built, index) => {
+                  const mergedJumboExtension =
+                    jumboResult !== null && jumboResult.mergedIntoIndex === index
+                      ? jumboResult.extensions[index]
+                      : null;
+                  const displayedExtension =
+                    chainExtensions.length === builtExtensions.length
+                      ? chainExtensions[index] ?? built.encoded
+                      : built.encoded;
+
+                  return (
+                    <div className="extension-card" key={built.entry.id}>
+                      <div className="extension-card__head">
+                        <div className="extension-card__title-group">
+                          <span className="extension-card__title">
+                            {extensionTitle(built.entry.kind)}
+                          </span>
+                          <span className="meta">
+                            type {displayedExtension.type} &middot;{' '}
+                            {displayedExtension.bytes.length} bytes
+                          </span>
+                        </div>
+                        <div className="extension-card__actions">
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            aria-label={`Move extension ${index + 1} up`}
+                            disabled={index === 0}
+                            onClick={() => moveExtension(index, -1)}
+                          >
+                            &uarr;
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            aria-label={`Move extension ${index + 1} down`}
+                            disabled={index === form.extensions.length - 1}
+                            onClick={() => moveExtension(index, 1)}
+                          >
+                            &darr;
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            aria-label={`Remove extension ${index + 1}`}
+                            onClick={() => removeExtension(built.entry.id)}
+                          >
+                            &times;
+                          </button>
+                        </div>
+                      </div>
+                      <div className="extension-grid">
+                        {renderExtensionFields(built)}
+                      </div>
+                      {mergedJumboExtension ? (
+                        <p className="field__help">
+                          Jumbo Payload option added automatically (
+                          {computedPayloadLength} bytes). It is removed when the payload
+                          returns to 65,535 bytes or less.
+                        </p>
+                      ) : null}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1152,7 +1306,9 @@ export function Ipv6Builder({ initialBytes }: Ipv6BuilderProps = {}) {
               wide
               help={
                 form.payloadLengthAuto
-                  ? `Appended after the extension chain. Auto payload length includes ${extensionLength} extension byte(s) + ${payloadBytes.length} payload byte(s) = ${computedPayloadLength} bytes.`
+                  ? isJumbogram
+                    ? `Appended after the extension chain. Jumbogram: Payload Length is 0 and the Jumbo Payload option reports ${extensionLength} extension byte(s) + ${payloadBytes.length} payload byte(s) = ${computedPayloadLength} bytes.`
+                    : `Appended after the extension chain. Auto payload length includes ${extensionLength} extension byte(s) + ${payloadBytes.length} payload byte(s) = ${computedPayloadLength} bytes.`
                   : `Appended after the extension chain. Payload length is manual, so it may not match these ${payloadBytes.length} payload byte(s).`
               }
             >

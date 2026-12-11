@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { ClipboardEvent, FocusEvent } from 'react';
 import { AutoToggle, Field, NumberField } from './Field';
 import { HexPreview } from './HexPreview';
@@ -81,6 +81,8 @@ function replaceOptionByte(current: OptionRow, index: number, value: string): Op
 export interface Ipv4BuilderProps {
   /** When provided, the builder starts from this PDU instead of its defaults. */
   initialBytes?: Uint8Array;
+  /** Reports the live preview so the app can save the current PDU. */
+  onPreviewChange?: (bytes: Uint8Array, hasErrors: boolean, hex: string) => void;
 }
 
 function bytesToOptionRows(options: Uint8Array): OptionRow[] {
@@ -133,7 +135,7 @@ function createIpv4FormState(bytes: Uint8Array): Ipv4FormState {
   };
 }
 
-export function Ipv4Builder({ initialBytes }: Ipv4BuilderProps = {}) {
+export function Ipv4Builder({ initialBytes, onPreviewChange }: Ipv4BuilderProps = {}) {
   const [form, setForm] = useState<Ipv4FormState>(() =>
     initialBytes === undefined ? INITIAL_STATE : createIpv4FormState(initialBytes),
   );
@@ -392,6 +394,13 @@ export function Ipv4Builder({ initialBytes }: Ipv4BuilderProps = {}) {
   if (checksumWarning !== null) {
     warnings.push(checksumWarning);
   }
+
+  const previewHex = bytesToHexStream(bytes);
+  useEffect(() => {
+    onPreviewChange?.(bytes, hasErrors, previewHex);
+    // previewHex is the stable representation of the freshly built bytes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [previewHex, hasErrors, onPreviewChange]);
 
   function handleIhlAutoChange(checked: boolean) {
     setForm((previous) => ({

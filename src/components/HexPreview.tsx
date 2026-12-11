@@ -33,7 +33,7 @@ interface CopyButtonProps {
   small?: boolean;
 }
 
-function CopyButton({ text, label, small = false }: CopyButtonProps) {
+export function CopyButton({ text, label, small = false }: CopyButtonProps) {
   const [status, setStatus] = useState<'idle' | 'copied' | 'error'>('idle');
   const timeout = useRef<number | undefined>(undefined);
 

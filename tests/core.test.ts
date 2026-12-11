@@ -17,16 +17,33 @@ import {
   bytesToHexStream,
   bytesToJavaArrayString,
 } from '../src/core/hex.ts';
+import { PDU_GALLERY_CASES } from '../src/core/pduGallery.ts';
+import {
+  bytesToSavedHex,
+  createSavedPdu,
+  loadSavedPdus,
+  parseSavedPduStorage,
+  persistSavedPdus,
+  SAVED_PDU_STORAGE_KEY,
+  savedPduToBytes,
+  serializeSavedPdus,
+  updateSavedPdu,
+  type SavedPduStorage,
+} from '../src/core/savedPdus.ts';
 import {
   applyIpv6NextHeaderChain,
+  applyJumboPayload,
   encodeAhExtension,
   encodeFragmentExtension,
   encodeGenericIpv6Extension,
+  encodeJumboPayloadOption,
   encodeMobilityExtension,
   encodeRoutingExtension,
   IPV6_EXTENSION_MAX_HEADERS,
   padGenericExtensionBody,
   parseIpv6ExtensionChain,
+  readJumboPayloadOption,
+  stripJumboPayloadOption,
   validateIpv6ExtensionChain,
 } from '../src/core/ipv6Extensions.ts';
 
@@ -278,6 +295,63 @@ test('IPv6 extension chain validation rejects duplicate headers and caps length'
   assert.match(overLimit[0]?.message ?? '', /capped at 16 headers/);
 });
 
+test('IPv6 jumbograms add the Jumbo Payload option and set Payload Length to zero', () => {
+  const payload = new Uint8Array(70000);
+  const jumbo = applyJumboPayload([], 70008);
+
+  assert.equal(jumbo.added?.type, 0);
+  assert.equal(jumbo.mergedIntoIndex, null);
+  assert.equal(jumbo.extensions.length, 1);
+
+  const hop = jumbo.extensions[0];
+  assert.ok(hop);
+  assert.deepEqual(
+    [...hop.bytes.slice(2, 8)],
+    [0xc2, 0x04, 0x00, 0x01, 0x11, 0x78],
+  );
+  assert.equal(readJumboPayloadOption(hop.bytes.slice(2)), 70008);
+
+  const pdu = new Ipv6Pdu({
+    payloadLength: 0,
+    nextHeader: 17,
+    extensions: jumbo.extensions,
+    payload,
+    source: parseIpv6Address('2001:db8::1') ?? [],
+    destination: parseIpv6Address('2001:db8::2') ?? [],
+  });
+  const bytes = pdu.toByteArray();
+
+  assert.deepEqual([...bytes.slice(4, 8)], [0, 0, 0, 64]);
+  assert.deepEqual([...bytes.slice(40, 48)], [17, 0, 0xc2, 0x04, 0x00, 0x01, 0x11, 0x78]);
+  assert.equal(bytes.length, IPV6_HEADER_BYTES + 8 + payload.length);
+
+  const parsed = parseIpv6ExtensionChain(bytes);
+  assert.equal(parsed.extensions.length, 1);
+  assert.equal(parsed.payloadOffset, IPV6_HEADER_BYTES + 8);
+  assert.equal(readJumboPayloadOption(parsed.extensions[0]?.bytes.slice(2) ?? new Uint8Array()), 70008);
+});
+
+test('IPv6 jumbograms merge into an existing Hop-by-Hop header without duplicating the option', () => {
+  const hop = encodeGenericIpv6Extension(0, new Uint8Array([0x01, 0x04, 0xaa, 0xbb, 0xcc, 0xdd]));
+  const destination = encodeGenericIpv6Extension(60, new Uint8Array());
+
+  const merged = applyJumboPayload([hop, destination], 70000);
+  assert.equal(merged.added, null);
+  assert.equal(merged.mergedIntoIndex, 0);
+  assert.deepEqual(
+    [...(merged.extensions[0]?.bytes.slice(2, 8) ?? [])],
+    [0x01, 0x04, 0xaa, 0xbb, 0xcc, 0xdd],
+  );
+  assert.equal(readJumboPayloadOption(merged.extensions[0]?.bytes.slice(2) ?? new Uint8Array()), 70000);
+
+  const replaced = applyJumboPayload(merged.extensions, 70001);
+  const options = replaced.extensions[0]?.bytes.slice(2) ?? new Uint8Array();
+  assert.equal(readJumboPayloadOption(options), 70001);
+  assert.deepEqual([...stripJumboPayloadOption(options).slice(0, 6)], [0x01, 0x04, 0xaa, 0xbb, 0xcc, 0xdd]);
+
+  assert.equal(encodeJumboPayloadOption(0x01020304).length, 6);
+});
+
 test('IPv6 import walks the extension chain and preserves payload bytes', () => {
   const hop = encodeGenericIpv6Extension(0, new Uint8Array([0x01, 0x04]));
   const routing = encodeRoutingExtension(4, 1, new Uint8Array([0, 0, 0, 0]));
@@ -388,4 +462,165 @@ test('hex utilities render stream, dump and Java array', () => {
     'byte[] pdu = {\n    0x45, 0x00\n};',
   );
   assert.equal(bytesToJavaArrayString(new Uint8Array(0)), 'byte[] pdu = {};');
+});
+
+test('PDU gallery cases are unique, complete and parse with their IP version', () => {
+  assert.ok(PDU_GALLERY_CASES.length >= 20);
+
+  const ids = new Set<string>();
+  for (const pduCase of PDU_GALLERY_CASES) {
+    assert.equal(ids.has(pduCase.id), false, `duplicate gallery id ${pduCase.id}`);
+    ids.add(pduCase.id);
+
+    assert.ok(pduCase.name.length > 0, pduCase.id);
+    assert.ok(pduCase.summary.length > 0, pduCase.id);
+    assert.ok(pduCase.description.length > 0, pduCase.id);
+    assert.ok(pduCase.highlights.length > 0, pduCase.id);
+    assert.ok(pduCase.bytes.length >= IPV4_MIN_HEADER_BYTES, pduCase.id);
+
+    const version = (pduCase.bytes[0] ?? 0) >>> 4;
+    if (pduCase.family === 'ipv4') {
+      assert.equal(version, 4, pduCase.id);
+      assert.doesNotThrow(() => Ipv4Pdu.fromByteArray(pduCase.bytes), pduCase.id);
+    } else {
+      assert.equal(version, 6, pduCase.id);
+      assert.doesNotThrow(() => Ipv6Pdu.fromByteArray(pduCase.bytes), pduCase.id);
+      assert.doesNotThrow(() => parseIpv6ExtensionChain(pduCase.bytes), pduCase.id);
+    }
+  }
+});
+
+test('PDU gallery jumbogram cases carry RFC 2675 framing', () => {
+  const jumbo = PDU_GALLERY_CASES.find((pduCase) => pduCase.id === 'ipv6-jumbogram');
+  assert.ok(jumbo);
+  assert.equal(jumbo.bytes.length, IPV6_HEADER_BYTES + 8 + 70_000);
+  assert.deepEqual([...jumbo.bytes.slice(4, 8)], [0, 0, 0, 64]);
+  assert.equal(readJumboPayloadOption(jumbo.bytes.slice(42, 48)), 70_008);
+
+  const merged = PDU_GALLERY_CASES.find(
+    (pduCase) => pduCase.id === 'ipv6-jumbogram-merged',
+  );
+  assert.ok(merged);
+  assert.equal(merged.bytes[41], 1);
+  assert.equal(readJumboPayloadOption(merged.bytes.slice(48, 54)), 70_016);
+
+  const conflicting = PDU_GALLERY_CASES.find(
+    (pduCase) => pduCase.id === 'ipv6-jumbogram-fragment',
+  );
+  assert.ok(conflicting);
+  assert.equal(conflicting.invalidByDesign, true);
+  assert.deepEqual(
+    parseIpv6ExtensionChain(conflicting.bytes).extensions.map((extension) => extension.type),
+    [0, 44],
+  );
+});
+
+function createMemoryStorage(): SavedPduStorage & { values: Map<string, string> } {
+  const values = new Map<string, string>();
+  return {
+    values,
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => {
+      values.set(key, value);
+    },
+  };
+}
+
+test('saved PDUs round-trip compact hex, name, flavor and timestamps', () => {
+  const bytes = PDU_GALLERY_CASES[0]?.bytes;
+  assert.ok(bytes);
+
+  const created = createSavedPdu(
+    {
+      name: '  Minimal IPv4  ',
+      flavor: '  Baseline PDU for tests  ',
+      family: 'ipv4',
+      bytes,
+    },
+    new Date('2026-01-02T03:04:05.000Z'),
+  );
+
+  assert.equal(created.name, 'Minimal IPv4');
+  assert.equal(created.flavor, 'Baseline PDU for tests');
+  assert.equal(created.createdAt, '2026-01-02T03:04:05.000Z');
+  assert.equal(created.updatedAt, created.createdAt);
+  assert.equal(created.bytesHex, bytesToSavedHex(bytes));
+  assert.deepEqual([...(savedPduToBytes(created) ?? [])], [...bytes]);
+
+  const updated = updateSavedPdu(
+    created,
+    {
+      name: 'Renamed IPv4',
+      flavor: '',
+      family: 'ipv4',
+      bytes,
+    },
+    new Date('2026-01-03T04:05:06.000Z'),
+  );
+
+  assert.equal(updated.id, created.id);
+  assert.equal(updated.createdAt, created.createdAt);
+  assert.equal(updated.updatedAt, '2026-01-03T04:05:06.000Z');
+  assert.equal(updated.name, 'Renamed IPv4');
+  assert.equal(updated.flavor, '');
+});
+
+test('saved PDU storage drops damaged entries and keeps valid ones', () => {
+  const valid = createSavedPdu({
+    name: 'Valid IPv4',
+    flavor: 'Kept',
+    family: 'ipv4',
+    bytes: PDU_GALLERY_CASES[0]?.bytes ?? new Uint8Array([0x45]),
+  });
+
+  const raw = JSON.stringify({
+    version: 1,
+    pdus: [
+      valid,
+      { ...valid, id: 'wrong-family', family: 'ipv6' },
+      { ...valid, id: 'bad-hex', bytesHex: 'not hex' },
+      { ...valid, id: 'no-name', name: '   ' },
+    ],
+  });
+
+  const parsed = parseSavedPduStorage(raw);
+  assert.equal(parsed.pdus.length, 1);
+  assert.equal(parsed.pdus[0]?.id, valid.id);
+  assert.equal(parsed.error, 'Ignored 3 damaged saved PDU entries.');
+
+  assert.equal(parseSavedPduStorage('{').pdus.length, 0);
+  assert.match(parseSavedPduStorage('{').error ?? '', /not valid JSON/);
+  assert.match(parseSavedPduStorage('[]').error ?? '', /unexpected shape/);
+});
+
+test('saved PDU storage loads, writes and reports write failures', () => {
+  const storage = createMemoryStorage();
+  assert.deepEqual(loadSavedPdus(storage), { pdus: [], error: null });
+
+  const saved = createSavedPdu({
+    name: 'Persisted IPv4',
+    flavor: 'Survives a reload',
+    family: 'ipv4',
+    bytes: PDU_GALLERY_CASES[0]?.bytes ?? new Uint8Array([0x45]),
+  });
+
+  assert.deepEqual(persistSavedPdus([saved], storage), { ok: true });
+  const loaded = loadSavedPdus(storage);
+  assert.equal(loaded.error, null);
+  assert.equal(loaded.pdus.length, 1);
+  assert.equal(loaded.pdus[0]?.id, saved.id);
+  assert.equal(
+    serializeSavedPdus(loaded.pdus),
+    storage.values.get(SAVED_PDU_STORAGE_KEY),
+  );
+
+  const failing: SavedPduStorage = {
+    getItem: () => null,
+    setItem: () => {
+      throw new Error('quota exceeded');
+    },
+  };
+  const failure = persistSavedPdus([saved], failing);
+  assert.equal(failure.ok, false);
+  assert.match(failure.ok ? '' : failure.message, /could not be written/);
 });

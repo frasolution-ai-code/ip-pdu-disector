@@ -113,6 +113,155 @@ export function encodeGenericIpv6Extension(type: number, body: Uint8Array): Enco
   return { type: clampByte(type), bytes };
 }
 
+/** IPv6 Jumbo Payload option (RFC 2675): type 0xC2, data length 4. */
+export const IPV6_JUMBO_PAYLOAD_OPTION_TYPE = 0xc2;
+export const IPV6_JUMBO_PAYLOAD_OPTION_LENGTH = 4;
+
+/** Encode the 32-bit Jumbo Payload option value (packet length after the base header). */
+export function encodeJumboPayloadOption(payloadLength: number): Uint8Array {
+  const safe = clampUint32(payloadLength);
+  return new Uint8Array([
+    IPV6_JUMBO_PAYLOAD_OPTION_TYPE,
+    IPV6_JUMBO_PAYLOAD_OPTION_LENGTH,
+    (safe >>> 24) & 0xff,
+    (safe >>> 16) & 0xff,
+    (safe >>> 8) & 0xff,
+    safe & 0xff,
+  ]);
+}
+
+/**
+ * Remove any existing Jumbo Payload option from a raw Hop-by-Hop option
+ * sequence. Other options (and Pad1 bytes) are preserved byte-for-byte.
+ */
+export function stripJumboPayloadOption(options: Uint8Array): Uint8Array {
+  const kept: number[] = [];
+  let index = 0;
+
+  while (index < options.length) {
+    const type = options[index] ?? 0;
+
+    if (type === 0) {
+      // Pad1 is a single zero byte and has no length field.
+      kept.push(0);
+      index += 1;
+      continue;
+    }
+
+    const length = options[index + 1];
+    const end = index + 2 + (length ?? 0);
+    if (length === undefined || end > options.length) {
+      // Malformed tail: keep it so validation/editing can surface the problem.
+      for (let cursor = index; cursor < options.length; cursor += 1) {
+        kept.push(options[cursor] ?? 0);
+      }
+      break;
+    }
+
+    if (type !== IPV6_JUMBO_PAYLOAD_OPTION_TYPE) {
+      for (let cursor = index; cursor < end; cursor += 1) {
+        kept.push(options[cursor] ?? 0);
+      }
+    }
+    index = end;
+  }
+
+  return new Uint8Array(kept);
+}
+
+/** Read the Jumbo Payload option value from a raw option sequence, if present. */
+export function readJumboPayloadOption(options: Uint8Array): number | null {
+  let index = 0;
+
+  while (index < options.length) {
+    const type = options[index] ?? 0;
+    if (type === 0) {
+      index += 1;
+      continue;
+    }
+
+    const length = options[index + 1];
+    if (length === undefined) {
+      return null;
+    }
+    const end = index + 2 + length;
+    if (end > options.length) {
+      return null;
+    }
+
+    if (
+      type === IPV6_JUMBO_PAYLOAD_OPTION_TYPE &&
+      length === IPV6_JUMBO_PAYLOAD_OPTION_LENGTH
+    ) {
+      return (
+        (((options[index + 2] ?? 0) << 24) >>> 0) +
+        ((options[index + 3] ?? 0) << 16) +
+        ((options[index + 4] ?? 0) << 8) +
+        (options[index + 5] ?? 0)
+      );
+    }
+
+    index = end;
+  }
+
+  return null;
+}
+
+export interface Ipv6JumboPayloadResult {
+  /** Extension chain with the Jumbo Payload option applied. */
+  extensions: EncodedIpv6Extension[];
+  /** Synthetic Hop-by-Hop header added at the front, if the chain had none. */
+  added: EncodedIpv6Extension | null;
+  /** Index of an existing Hop-by-Hop header that absorbed the option. */
+  mergedIntoIndex: number | null;
+}
+
+/**
+ * Apply RFC 2675 jumbogram framing to an extension chain.
+ *
+ * The Jumbo Payload option must live in the first Hop-by-Hop Options header.
+ * If the chain already has one, the option is merged into it (replacing any
+ * stale Jumbo Payload option); otherwise a synthetic Hop-by-Hop header is
+ * prepended. The caller is responsible for writing Payload Length = 0.
+ */
+export function applyJumboPayload(
+  extensions: readonly EncodedIpv6Extension[],
+  payloadLength: number,
+): Ipv6JumboPayloadResult {
+  const option = encodeJumboPayloadOption(payloadLength);
+  const hopIndex = extensions.findIndex((extension) => extension.type === 0);
+
+  if (hopIndex === -1) {
+    const added = encodeGenericIpv6Extension(0, option);
+    return {
+      extensions: [
+        added,
+        ...extensions.map((extension) => ({
+          type: extension.type,
+          bytes: new Uint8Array(extension.bytes),
+        })),
+      ],
+      added,
+      mergedIntoIndex: null,
+    };
+  }
+
+  const merged = extensions.map((extension, index) => {
+    if (index !== hopIndex) {
+      return { type: extension.type, bytes: new Uint8Array(extension.bytes) };
+    }
+
+    const options = stripJumboPayloadOption(extension.bytes.slice(2));
+    const withJumbo = new Uint8Array(options.length + option.length);
+    withJumbo.set(options, 0);
+    withJumbo.set(option, options.length);
+
+    return encodeGenericIpv6Extension(0, withJumbo);
+  });
+
+  return { extensions: merged, added: null, mergedIntoIndex: hopIndex };
+}
+
 export function encodeRoutingExtension(
   routingType: number,
   segmentsLeft: number,

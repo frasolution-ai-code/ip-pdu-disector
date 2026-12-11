@@ -10,7 +10,7 @@ No external IP parsing libraries should be used; all header construction/validat
 
 ## Status
 
-Phases 0-5 are implemented, with core unit tests added. IPv6 extension headers and payload are implemented in Phase 3.3. Remaining backlog: persistence, random generation, and tagging.
+Phases 0-5 are implemented, with core unit tests added. IPv6 extension headers, payload and jumbograms (RFC 2675) are implemented in Phase 3.3/6. Remaining backlog: persistence, random generation, and tagging.
 
 ---
 
@@ -48,7 +48,7 @@ Phases 0-5 are implemented, with core unit tests added. IPv6 extension headers a
 | 0‑3  | **Version** | 4 bits | Must be `0x6` (hard‑coded, display as `6`) |
 | 4‑11 | **Traffic Class** | 8 bits | 0‑255 |
 | 12‑29 | **Flow Label** | 20 bits | 0‑0xFFFFF (1 048 575) |
-| 30‑45 | **Payload Length** | 16 bits | Length of all extension headers + transport header. 0‑65535. |
+| 30‑45 | **Payload Length** | 16 bits | Length of all extension headers + transport header. 0‑65535, except `0` when a Jumbo Payload option supplies the real length (jumbogram, RFC 2675). |
 | 46‑53 | **Next Header** | 8 bits | e.g. 6=TCP, 17=UDP, 58=ICMPv6, 0=Hop-by-Hop. |
 | 54‑61 | **Hop Limit** | 8 bits | 0‑255. Decremented by each router. |
 | 62‑193 | **Source Address** | 128 bits (16 octets) | Hex colon‑separated format (e.g. `2001:db8::1`). Each hextet 0‑FFFF. |
@@ -58,7 +58,7 @@ Phases 0-5 are implemented, with core unit tests added. IPv6 extension headers a
 - **Version**: disabled, always shows `6`.
 - **Traffic Class**: 0‑255 spinner/input. Grayish‑red / error‑red feedback.
 - **Flow Label**: 0‑0xFFFFF. Implement as decimal input with max enforcement.
-- **Payload Length**: 0‑65535. Auto by default: extension-header chain length + payload length. Turn off the toggle to keep a manual value, even when it disagrees with the built bytes.
+- **Payload Length**: 0‑65535. Auto by default: extension-header chain length + payload length. Turn off the toggle to keep a manual value, even when it disagrees with the built bytes. Payloads above 65535 need jumbogram handling (see Phase 6), not a clamped value.
 - **Next Header**: dropdown of common protocol numbers (ICMPv6=58, TCP=6, UDP=17, etc.) plus “Custom” field where user can type a value 0‑255. With extensions present, this is the **final** upper-layer protocol; the base header and each extension link to the next automatically.
 - **Hop Limit**: 0‑255.
 - **Source/Destination Address**: IPv6 address input. Validate each hextet 0‑FFFF. Accept shorthand notation (`::`), but on blur normalize to full 8‑hextet representation. Show error above the field if format invalid. While typing, grayish‑red; on blur, classic red if invalid.
@@ -244,6 +244,15 @@ When the Vite React TypeScript template is scaffolded, it includes:
 - [ ] Add persistence (localStorage) of a built PDU configuration.
 - [ ] Add random PDU generator button for each version.
 - [x] Add unit tests for the core PDU classes.
+- [x] Add IPv6 jumbogram support (RFC 2675) for payloads > 65,535 bytes.
+  - [x] **Fixed:** with auto Payload Length on, the builder now writes `Payload Length = 0` for oversized PDUs instead of clamping to 65,535.
+  - [x] Auto mode adds the **Jumbo Payload option** (`0xC2`, option data length `4`) with the 32-bit length of everything after the 40-byte base header, including the Hop-by-Hop header.
+  - [x] If the chain has a **Hop-by-Hop Options** header, the option is merged into it (any stale option is replaced); otherwise a synthetic Hop-by-Hop header is prepended. A read-only "Jumbo Payload (auto)" card appears in the extension list.
+  - [x] A dismissable banner at the top of the IPv6 form explains the jumbogram, links to RFC 2675, and notes whether the header was added or merged.
+  - [x] A **Fragment header** alongside a jumbogram shows a warning to remove the Fragment header or reduce the payload to ≤65,535 bytes.
+  - [x] Manual Payload Length still allows `0`; an oversized built payload without auto mode is reported by the existing mismatch warning instead of producing a silent jumbogram.
+  - [x] Import preserves jumbogram packets: the extension chain (including the Jumbo Payload option) and all trailing payload bytes round-trip, with Payload Length kept manual.
+  - [x] Tests cover the boundary/header bytes, 32-bit option encoding, option merging/replacement, and round-trip parsing.
 
 ---
 
@@ -254,7 +263,7 @@ When the Vite React TypeScript template is scaffolded, it includes:
 - **Performance**: The hex preview should update on every `onChange`; since the PDU is tiny (≤ 40 bytes), re‑computing the byte array each keystroke is negligible.
 - **Accessibility**: Ensure error messages are announced by screen readers (use `role="alert"` or ARIA live region).
 - **Browser compatibility**: Target modern browsers (Chrome, Edge, Firefox, Safari). No need for IE support.
-- **Implementation notes**: The IPv4 flag bits use the standard byte positions (Reserved `0x80`, DF `0x40`, MF `0x20` in byte 6). Fragment offset is entered in bytes and must be a multiple of 8 (maximum representable value 65528). IHL, total length and header checksum auto-calculate by default; turn a toggle off to enter a manual value and intentionally create a mismatched PDU. IPv4 appends the payload hex after the header. IPv6 appends a chained extension-header editor plus payload; Payload Length auto-calculates as chain length + payload length, with a manual override. Extension Next Header link bytes are generated automatically, and custom/experimental extension types accept any 0‑255 value.
+- **Implementation notes**: The IPv4 flag bits use the standard byte positions (Reserved `0x80`, DF `0x40`, MF `0x20` in byte 6). Fragment offset is entered in bytes and must be a multiple of 8 (maximum representable value 65528). IHL, total length and header checksum auto-calculate by default; turn a toggle off to enter a manual value and intentionally create a mismatched PDU. IPv4 appends the payload hex after the header. IPv6 appends a chained extension-header editor plus payload; Payload Length auto-calculates as chain length + payload length, with a manual override. Payloads larger than 65,535 bytes become jumbograms (RFC 2675): the base Payload Length is written as 0 and a Jumbo Payload option is added to (or merged into) the first Hop-by-Hop header. Extension Next Header link bytes are generated automatically, and custom/experimental extension types accept any 0‑255 value.
 
 ---
 
