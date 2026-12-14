@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { bytesToHexStream } from '../core/hex';
-import { PDU_GALLERY_CASES, type PduGalleryCase } from '../core/pduGallery';
+import {
+  getPduGalleryEthernetInfo,
+  PDU_GALLERY_CASES,
+  type PduGalleryCase,
+} from '../core/pduGallery';
 import { savedPduToBytes, type SavedPdu } from '../core/savedPdus';
 import { CopyButton } from './HexPreview';
 import { useDialogBehavior } from './useDialogBehavior';
@@ -134,8 +138,12 @@ export function PduGallery({
         ? { kind: 'case', id: selectedCase.id }
         : null;
 
+  const selectedEthernet =
+    selectedCase !== undefined ? getPduGalleryEthernetInfo(selectedCase) : null;
   const selectedBytes =
-    selectedSaved !== undefined ? savedPduToBytes(selectedSaved) : selectedCase?.bytes ?? null;
+    selectedSaved !== undefined
+      ? savedPduToBytes(selectedSaved)
+      : selectedEthernet?.dataField ?? selectedCase?.bytes ?? null;
   const selectedFamily = selectedSaved?.family ?? selectedCase?.family ?? 'ipv4';
   const familyLabel = selectedFamily === 'ipv4' ? 'IPv4' : 'IPv6';
   const selectedName = selectedSaved?.name ?? selectedCase?.name ?? 'PDU';
@@ -148,6 +156,9 @@ export function PduGallery({
     selectedSaved !== undefined
       ? selectedBytes === null
       : selectedCase?.invalidByDesign === true;
+  const shownPadding = selectedEthernet?.shownPaddingBytes ?? 0;
+  const paddingRfc =
+    selectedEthernet?.rfc ?? (selectedFamily === 'ipv4' ? 'RFC 894' : 'RFC 2464');
   const badgeText =
     selectedSaved !== undefined
       ? selectedBytes === null
@@ -155,7 +166,9 @@ export function PduGallery({
         : `${selectedBytes.length.toLocaleString()} bytes`
       : selectedCase?.invalidByDesign
         ? 'Invalid by design'
-        : `${selectedCase?.bytes.length.toLocaleString() ?? 0} bytes`;
+        : shownPadding > 0 && selectedBytes !== null
+          ? `${selectedBytes.length.toLocaleString()} bytes (${selectedCase?.bytes.length.toLocaleString() ?? 0} IP + ${shownPadding} pad)`
+          : `${selectedCase?.bytes.length.toLocaleString() ?? 0} bytes`;
 
   const truncated = selectedBytes !== null && selectedBytes.length > PREVIEW_BYTES;
   const previewBytes =
@@ -356,6 +369,23 @@ export function PduGallery({
               </dl>
             ) : null}
 
+            {selectedEthernet !== null ? (
+              <section className="gallery__ethernet" aria-label="Ethernet framing">
+                <div className="gallery__ethernet-head">
+                  <p className="gallery__ethernet-title">
+                    {selectedEthernet.rfc} · EtherType{' '}
+                    {selectedEthernet.etherTypeLabel}
+                  </p>
+                  <span className="gallery__ethernet-tag">
+                    {selectedEthernet.paddingBytes === 0
+                      ? 'No padding needed'
+                      : `${selectedEthernet.paddingBytes} octets padding`}
+                  </span>
+                </div>
+                <p className="gallery__ethernet-note">{selectedEthernet.note}</p>
+              </section>
+            ) : null}
+
             {selectedBytes === null ? (
               <p className="notice notice--error" role="alert">
                 This saved PDU does not contain valid hex bytes, so it cannot be opened.
@@ -383,6 +413,15 @@ export function PduGallery({
                   for the complete packet.
                 </p>
               ) : null}
+              {shownPadding > 0 ? (
+                <p className="gallery__preview-note">
+                  The preview includes {shownPadding} zero padding octets appended at the
+                  end for {paddingRfc}. They are not part of the {familyLabel} datagram, so
+                  Copy copies the full Ethernet data field while Open in builder loads only
+                  the {selectedCase?.bytes.length.toLocaleString() ?? 0}-byte {familyLabel}{' '}
+                  PDU.
+                </p>
+              ) : null}
             </div>
 
             <div className="gallery__actions">
@@ -403,7 +442,9 @@ export function PduGallery({
               <span className="meta">
                 {selectedSaved !== undefined
                   ? 'Loads your saved bytes as a starting point; every field stays editable.'
-                  : 'Loads these exact bytes as a starting point; every field stays editable.'}
+                  : shownPadding > 0
+                    ? `Loads only the ${selectedCase?.bytes.length.toLocaleString() ?? 0}-byte ${familyLabel} datagram; the ${shownPadding} ${paddingRfc} padding octets stay at the Ethernet layer.`
+                    : 'Loads these exact bytes as a starting point; every field stays editable.'}
               </span>
               {selectedSaved !== undefined ? (
                 <button

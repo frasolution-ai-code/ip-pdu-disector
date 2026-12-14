@@ -24,7 +24,10 @@ A React + TypeScript + Vite tool for building, inspecting and exporting IPv4 and
 - **PDU gallery**
   - One menu button in the header opens a modal library of prebuilt edge-case PDUs (IPv4 and IPv6).
   - Each case shows a plain-language description, field-by-field notes and a hex stream preview; huge jumbograms are truncated with a note.
-  - **Open in builder** loads the exact bytes into the matching builder, so every field stays editable.
+  - **RFC 894 Ethernet framing notes** appear for every case: IPv4 cases show EtherType `0x0800`, the 46-octet minimum Ethernet data field and how many zero padding octets are required; IPv6 cases cite RFC 2464 and EtherType `0x86DD` instead, since RFC 894 is IPv4-only.
+  - A dedicated **IPv4 padded to 46-octet Ethernet minimum** case previews a 20-byte IPv4 datagram followed by 26 zero padding octets. Copy includes the 46-octet Ethernet data field, while **Open in builder** loads only the 20-byte IPv4 PDU so Total Length stays 20.
+  - A second padded case shows a synthetic **IPv6 No Next Header (59)** packet: a valid but rare 40-byte IPv6 PDU plus 6 zero padding octets under RFC 2464, flagged as unusual traffic that naive parsers may mishandle.
+  - **Open in builder** loads the exact IP bytes into the matching builder, so every field stays editable.
   - Intentionally malformed cases are labelled "Invalid by design".
 - **Your own PDU library**
   - **Save current PDU** in the header stores the active builder output in this browser's `localStorage`, with a name and optional flavor text.
@@ -114,6 +117,7 @@ tests/
 ## Implementation notes
 
 - **Payload handling.** Both builders append a hex payload. IPv4 auto total length includes the payload. IPv6 Payload Length counts the extension-header chain plus payload, never the 40-byte base header.
+- **Ethernet padding (RFC 894 / RFC 2464).** Ethernet requires a 46-octet minimum data field. Gallery cases keep IP bytes separate from any link-layer padding, so padding is shown in the preview for the padded IPv4 and IPv6 cases but never imported into the IP builder, IP length fields or checksums.
 - **IPv6 extension headers.** Each entry is encoded as complete bytes with its Next Header byte initially zero; the chain helper then rewrites those bytes so each header points to the next, and the final header points at the selected upper-layer protocol. Generic options headers are padded to an 8-octet boundary with zero bytes (Pad1). Fragment offsets are entered in bytes, validated as multiples of 8, and stored in 8-byte units.
 - **Custom extension types.** The raw template lets you choose any 0–255 Next Header value, so experimental (253/254), unassigned or private extension types can still be built and inspected.
 - **Hop-by-Hop ordering.** The builder warns when a Hop-by-Hop header is not first in the chain, because routers expect it immediately after the base header.

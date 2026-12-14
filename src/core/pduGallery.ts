@@ -13,6 +13,23 @@ import {
 
 export type PduGalleryFamily = 'ipv4' | 'ipv6';
 
+/** RFC 894 (IPv4) and RFC 2464 (IPv6) require a 46-octet minimum Ethernet data field. */
+export const ETHERNET_MIN_DATA_FIELD_BYTES = 46;
+
+export interface PduGalleryEthernetInfo {
+  rfc: 'RFC 894' | 'RFC 2464';
+  etherType: number;
+  etherTypeLabel: string;
+  minimumDataBytes: number;
+  /** Zero padding octets required after the IP datagram to reach 46 octets. */
+  paddingBytes: number;
+  /** Padding octets physically shown at the end of the preview. */
+  shownPaddingBytes: number;
+  /** Bytes shown in the Ethernet data field preview (IP datagram plus shown padding). */
+  dataField: Uint8Array;
+  note: string;
+}
+
 export interface PduGalleryCase {
   id: string;
   family: PduGalleryFamily;
@@ -22,10 +39,18 @@ export interface PduGalleryCase {
   description: string;
   /** Short field-by-field notes shown in the detail pane. */
   highlights: readonly string[];
-  /** Exact wire bytes, produced by the same encoders the builders use. */
+  /** Exact IP wire bytes, produced by the same encoders the builders use. */
   bytes: Uint8Array;
   /** The builder still emits these bytes, but flags the packet as broken. */
   invalidByDesign?: boolean;
+  /**
+   * Optional RFC 894 (IPv4) or RFC 2464 (IPv6) Ethernet padding shown after the
+   * IP datagram in the gallery preview. These bytes are link-layer only and are
+   * never loaded into the IP builder.
+   */
+  linkPadding?: Uint8Array;
+  /** Overrides the generated Ethernet-framing note for special cases. */
+  ethernetNote?: string;
 }
 
 const DE_AD_BE_EF = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
@@ -81,6 +106,61 @@ function jumbogramBytes(
     extensions: jumbo.extensions,
     payload,
   }).toByteArray();
+}
+
+function defaultEthernetNote(
+  pduCase: PduGalleryCase,
+  paddingBytes: number,
+): string {
+  const dataNote =
+    paddingBytes > 0
+      ? `The ${pduCase.bytes.length}-byte IP datagram is followed by ${paddingBytes} zero padding octets so the Ethernet data field reaches the ${ETHERNET_MIN_DATA_FIELD_BYTES}-octet minimum.`
+      : `The ${pduCase.bytes.length}-byte IP datagram already meets the ${ETHERNET_MIN_DATA_FIELD_BYTES}-octet minimum, so no Ethernet padding is required.`;
+  const invalidNote = pduCase.invalidByDesign
+    ? ' This case is invalid by design, so it is not a conforming Ethernet encapsulation as shown.'
+    : '';
+
+  if (pduCase.family === 'ipv4') {
+    return `RFC 894 carries IPv4 in an Ethernet frame with EtherType 0x0800. ${dataNote}${invalidNote} Ethernet padding is not counted in the IPv4 Total Length field and is discarded by the IP receiver.`;
+  }
+
+  return `RFC 894 applies to IPv4 only; IPv6 over Ethernet uses RFC 2464 with EtherType 0x86DD. ${dataNote}${invalidNote} The same 46-octet Ethernet data minimum and link-layer-only padding rules apply.`;
+}
+
+/**
+ * RFC 894 / RFC 2464 framing details for one gallery case. The IP datagram is
+ * kept separate from any Ethernet padding so "Open in builder" never imports
+ * link-layer bytes into the IP header.
+ */
+export function getPduGalleryEthernetInfo(
+  pduCase: PduGalleryCase,
+): PduGalleryEthernetInfo {
+  const isIpv4 = pduCase.family === 'ipv4';
+  const rfc = isIpv4 ? 'RFC 894' : 'RFC 2464';
+  const etherType = isIpv4 ? 0x0800 : 0x86dd;
+  const paddingBytes = Math.max(
+    0,
+    ETHERNET_MIN_DATA_FIELD_BYTES - pduCase.bytes.length,
+  );
+  const linkPadding = pduCase.linkPadding ?? new Uint8Array(0);
+  let dataField = pduCase.bytes;
+
+  if (linkPadding.length > 0) {
+    dataField = new Uint8Array(pduCase.bytes.length + linkPadding.length);
+    dataField.set(pduCase.bytes);
+    dataField.set(linkPadding, pduCase.bytes.length);
+  }
+
+  return {
+    rfc,
+    etherType,
+    etherTypeLabel: `0x${etherType.toString(16).toUpperCase().padStart(4, '0')}`,
+    minimumDataBytes: ETHERNET_MIN_DATA_FIELD_BYTES,
+    paddingBytes,
+    shownPaddingBytes: linkPadding.length,
+    dataField,
+    note: pduCase.ethernetNote ?? defaultEthernetNote(pduCase, paddingBytes),
+  };
 }
 
 const routerAlert = encodeGenericIpv6Extension(0, new Uint8Array([0x05, 0x02, 0x00, 0x00]));
@@ -234,6 +314,29 @@ export const PDU_GALLERY_CASES: readonly PduGalleryCase[] = [
       checksum: 0xbeef,
     }),
     invalidByDesign: true,
+    ethernetNote:
+      'RFC 894 carries IPv4 in an Ethernet frame with EtherType 0x0800. This case is invalid by design: Total Length declares 49 bytes while only 20 IP bytes exist, so it is not a conforming RFC 894 packet. A valid 20-byte IPv4 datagram would need 26 zero padding octets to reach the 46-octet Ethernet data minimum.',
+  },
+  {
+    id: 'ipv4-ethernet-padding',
+    family: 'ipv4',
+    name: 'IPv4 padded to 46-octet Ethernet minimum (RFC 894)',
+    summary: '20-byte IPv4 header plus 26 zero octets so the Ethernet data field reaches 46.',
+    description:
+      'RFC 894 requires the Ethernet data field to contain at least 46 octets. This 20-byte IPv4 datagram is followed by 26 zero padding octets at the end, producing a 46-octet Ethernet data field. Total Length remains 20 because Ethernet padding is not part of the IP datagram.',
+    highlights: [
+      'IPv4 Total Length 00 14 stays 20; the 26 zero octets are not IP payload',
+      '20-byte IPv4 datagram + 26 zero padding octets = 46-octet Ethernet data minimum',
+      'Ethernet EtherType is 0x0800; the 14-byte Ethernet header and 4-byte FCS make a 64-byte minimum frame',
+      'Padding is link-layer only: it is excluded from Total Length and the IPv4 header checksum',
+      'Open in builder loads the 20-byte IPv4 datagram without the 26 padding octets',
+    ],
+    bytes: ipv4Bytes({}),
+    linkPadding: new Uint8Array(
+      ETHERNET_MIN_DATA_FIELD_BYTES - 20,
+    ),
+    ethernetNote:
+      'RFC 894 carries IPv4 in an Ethernet frame with EtherType 0x0800. The IPv4 datagram is 20 bytes and keeps Total Length 00 14; 26 zero octets follow it at the end so the Ethernet data field is exactly the 46-octet minimum. Those 26 octets are Ethernet padding, not IP payload: they are not counted in Total Length or covered by the IPv4 header checksum, and IP receivers discard them.',
   },
   {
     id: 'ipv6-minimal',
@@ -515,5 +618,28 @@ export const PDU_GALLERY_CASES: readonly PduGalleryCase[] = [
       payload: DE_AD_BE_EF,
     }).toByteArray(),
     invalidByDesign: true,
+  },
+  {
+    id: 'ipv6-ethernet-padding',
+    family: 'ipv6',
+    name: 'IPv6 No Next Header padded to 46-octet Ethernet minimum (RFC 2464)',
+    summary:
+      'Synthetic but valid 40-byte No Next Header IPv6 packet plus 6 zero Ethernet padding octets.',
+    description:
+      'A syntactically valid IPv6 base header with Payload Length 0 and Next Header 59 (No Next Header) is only 40 bytes. RFC 2464 pads it with 6 zero octets at the end so the Ethernet data field reaches the 46-octet minimum. This is a rare synthetic packet: ordinary IPv6 traffic carries an upper-layer header, but this form is useful for parser tests and can be used to confuse tools that do not expect an empty IPv6 datagram or mistake Ethernet padding for payload.',
+    highlights: [
+      '60 00 00 00 ... 3B 40 = empty IPv6 packet with Next Header 59 (No Next Header)',
+      'Payload Length 00 00 stays 0; the 6 trailing zero octets are Ethernet padding, not IPv6 payload',
+      '40-byte IPv6 packet + 6 zero padding octets = 46-octet Ethernet data minimum',
+      'Ethernet EtherType is 0x86DD (RFC 2464); RFC 894 is IPv4-only',
+      'Unusual synthetic PDU: valid IPv6, but not seen in normal traffic and easy for naive tools to mishandle',
+      'Open in builder loads only the 40-byte IPv6 packet without the 6 padding octets',
+    ],
+    bytes: ipv6Bytes({ nextHeader: 59 }),
+    linkPadding: new Uint8Array(
+      ETHERNET_MIN_DATA_FIELD_BYTES - 40,
+    ),
+    ethernetNote:
+      'RFC 894 applies to IPv4 only; IPv6 over Ethernet uses RFC 2464 with EtherType 0x86DD. This 40-byte IPv6 datagram uses Next Header 59 (No Next Header) and keeps Payload Length 00 00; 6 zero octets follow it at the end so the Ethernet data field reaches the 46-octet minimum. Those 6 octets are Ethernet padding, not IPv6 payload, and receivers discard them. The packet is syntactically valid but synthetic and rarely seen in real traffic; simple tools may mishandle it or misread the padding as upper-layer data.',
   },
 ];

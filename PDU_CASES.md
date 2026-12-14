@@ -12,6 +12,31 @@ Unless noted otherwise:
 
 PDU = Protocol Data Unit. In this tool it means one complete IP packet: the IP header, any extension headers, and the payload bytes.
 
+## RFC 894 Ethernet framing
+
+[RFC 894](https://www.rfc-editor.org/rfc/rfc894) defines how IPv4 datagrams are carried over Ethernet. The relevant points for this catalog are:
+
+- The Ethernet Type field is `0x0800` for IPv4.
+- The Ethernet data field must be at least **46 octets**. If the IPv4 datagram is shorter, the sender appends zero padding octets after it.
+- Padding is not part of the IPv4 datagram: it is not included in the IPv4 Total Length field and it is not covered by the IPv4 header checksum. The receiving IP layer discards it.
+- With the 14-byte Ethernet header (destination MAC, source MAC and EtherType) and the 4-byte FCS, a 46-octet data field gives the classic 64-byte minimum Ethernet frame. RFC 894 also sets the Ethernet MTU for IPv4 to 1500 octets.
+- RFC 894 is IPv4-only. IPv6 over Ethernet is defined by RFC 2464, uses EtherType `0x86DD`, and has the same 46-octet data-field minimum. The gallery shows RFC 894 notes on the IPv4 cases and RFC 2464 notes on the IPv6 cases.
+
+This table shows how the IPv4 gallery cases map onto an Ethernet data field. Padding is calculated from the actual bytes in each case; the manually mismatched case is not a conforming RFC 894 packet.
+
+| Gallery case | IPv4 bytes | RFC 894 padding | Ethernet data field |
+| --- | ---: | ---: | ---: |
+| Minimal IPv4 header | 20 | +26 | 46 |
+| IPv4 with Router Alert option | 24 | +22 | 46 |
+| IPv4 maximum header (IHL 15) | 60 | +0 | 60 |
+| IPv4 with payload | 24 | +22 | 46 |
+| IPv4 Don't Fragment (DF) | 20 | +26 | 46 |
+| IPv4 fragment (MF, offset 16) | 20 | +26 | 46 |
+| Mismatched IPv4 length and checksum | 20 actual (declares 49) | +26 if valid | 46 |
+| IPv4 padded to 46-octet Ethernet minimum | 20 | +26 (shown in dump) | 46 |
+
+The IPv6 gallery also includes a padded synthetic case: a 40-byte **No Next Header** packet plus 6 zero padding octets to reach the RFC 2464 46-octet minimum (case 18 below).
+
 ---
 
 ## IPv4 special cases
@@ -32,6 +57,7 @@ PDU = Protocol Data Unit. In this tool it means one complete IP packet: the IP h
 - `40` = TTL 64; `06` = TCP.
 - `F9 90` is the automatically computed header checksum.
 - No upper-layer payload follows.
+- **RFC 894 Ethernet:** EtherType `0x0800`; the 20-byte datagram needs 26 zero padding octets to reach the 46-octet Ethernet data minimum. Total Length remains 20.
 
 ### 2. IPv4 with a Router Alert option (IHL = 6)
 
@@ -48,6 +74,7 @@ PDU = Protocol Data Unit. In this tool it means one complete IP packet: the IP h
 - The final four bytes `94 04 00 00` are a Router Alert option: type `0x94`, length `4`, value `0`.
 - The checksum covers the options as well as the fixed header.
 - Auto total length includes the options; auto IHL follows the number of 4-byte option rows.
+- **RFC 894 Ethernet:** EtherType `0x0800`; the 24-byte datagram needs 22 zero padding octets to reach the 46-octet Ethernet data minimum. Total Length remains 24.
 
 ### 3. IPv4 maximum header options (IHL = 15)
 
@@ -66,6 +93,7 @@ PDU = Protocol Data Unit. In this tool it means one complete IP packet: the IP h
 - Bytes `0x14`â€“`0x3B` are 40 option bytes. Here every option byte is `01` (NOP padding), a valid but deliberately repetitive way to fill the maximum header.
 - No payload follows.
 - This case is useful for checking option-row boundaries: 10 rows of four bytes.
+- **RFC 894 Ethernet:** EtherType `0x0800`; the 60-byte datagram already exceeds the 46-octet Ethernet data minimum, so no padding is needed.
 
 ### 4. IPv4 with payload (auto total length)
 
@@ -82,6 +110,7 @@ PDU = Protocol Data Unit. In this tool it means one complete IP packet: the IP h
 - `11` = UDP.
 - `DE AD BE EF` is the payload.
 - `F9 81` was computed over the 20 header bytes only; payload bytes are not part of the IPv4 header checksum.
+- **RFC 894 Ethernet:** EtherType `0x0800`; the 24-byte datagram needs 22 zero padding octets to reach the 46-octet Ethernet data minimum. Total Length remains 24 and the padding is not treated as payload.
 
 ### 5. IPv4 Don't Fragment (DF)
 
@@ -98,6 +127,7 @@ PDU = Protocol Data Unit. In this tool it means one complete IP packet: the IP h
 - `00 14` = total length 20; this example is header-only.
 - The Reserved (evil) and MF bits are clear.
 - Toggling DF does not change the payload or length; it only changes the flag byte and checksum.
+- **RFC 894 Ethernet:** EtherType `0x0800`; the 20-byte datagram needs 26 zero padding octets to reach the 46-octet Ethernet data minimum. Total Length remains 20.
 
 ### 6. IPv4 fragment (MF set, offset 16)
 
@@ -114,6 +144,7 @@ PDU = Protocol Data Unit. In this tool it means one complete IP packet: the IP h
 - Bytes 7â€“8 (`00 02`) hold the 13-bit fragment offset in 8-byte units: 2 Ã— 8 = 16 bytes.
 - `00 14` = total length 20; this example is header-only. A real fragment would normally carry part of the original payload.
 - The builder accepts offsets from 0 to 65,528 in multiples of 8.
+- **RFC 894 Ethernet:** EtherType `0x0800`; this header-only example is 20 bytes, so a real Ethernet frame needs 26 zero padding octets to reach the 46-octet data minimum. Total Length remains 20.
 
 ### 7. Manually mismatched IPv4 length and checksum
 
@@ -129,6 +160,26 @@ PDU = Protocol Data Unit. In this tool it means one complete IP packet: the IP h
 - `BE EF` is a manual checksum, not the checksum computed from this header.
 - This requires turning off auto total length and auto checksum in the IPv4 builder.
 - The builder keeps the manual values and warns about the mismatch so you can test parser behaviour.
+- **RFC 894 Ethernet:** this is not a conforming RFC 894 packet because Total Length declares 49 bytes while only 20 bytes exist. A valid 20-byte datagram would need 26 zero padding octets; padding cannot repair the inconsistent Total Length.
+
+### 8. IPv4 padded to the 46-octet Ethernet minimum (RFC 894)
+
+**Family:** IPv4 (version 4, IHL 5)
+
+**Special:** A valid 20-byte IPv4 datagram followed by 26 zero octets of RFC 894 Ethernet padding. The padding is link-layer only and is not part of the IP PDU.
+
+```text
+00000000  45 00 00 14 00 00 00 00  40 06 F9 90 C0 A8 00 01 |E.......@.......|
+00000010  C0 A8 00 02 00 00 00 00  00 00 00 00 00 00 00 00 |................|
+00000020  00 00 00 00 00 00 00 00  00 00 00 00 00 00       |..............|
+```
+
+- `45 00 00 14` starts the same 20-byte IPv4 header as case 1: version 4, IHL 5 and Total Length 20.
+- The header ends at offset `0x13` with `C0 A8 00 01 C0 A8 00 02` (source `192.168.0.1`, destination `192.168.0.2`).
+- Bytes `0x14`-`0x2D` are 26 zero padding octets. They bring the Ethernet data field to exactly 46 octets.
+- The 14-byte Ethernet header and 4-byte FCS are not shown; together with this 46-octet data field they form the classic 64-byte minimum Ethernet frame.
+- Total Length remains `00 14` = 20 and the IPv4 checksum still covers only the 20-byte header. The padding is not IP payload and is discarded by the receiving IP layer.
+- The gallery preview and Copy include the 46-octet Ethernet data field, while **Open in builder** loads only the 20-byte IPv4 datagram.
 
 ---
 
@@ -480,6 +531,26 @@ The packet is **70,056 bytes** (40-byte base + 8-byte Hop-by-Hop + 8-byte Fragme
 - Actual bytes after the base header are only 4 (`DE AD BE EF`), so the packet is 44 bytes total.
 - This requires turning off the IPv6 auto Payload Length toggle.
 - The builder keeps the manual value and warns that it differs from the built payload. Imported PDUs start in this manual mode so the original bytes round-trip exactly.
+
+### 18. Synthetic IPv6 No Next Header padded to the 46-octet Ethernet minimum (RFC 2464)
+
+**Family:** IPv6 (version 6)
+
+**Special:** A syntactically valid but unusual 40-byte IPv6 packet with Payload Length 0 and Next Header 59 (No Next Header), followed by 6 zero octets of RFC 2464 Ethernet padding.
+
+```text
+00000000  60 00 00 00 00 00 3B 40  20 01 0D B8 00 00 00 00 |`.....;@ .......|
+00000010  00 00 00 00 00 00 00 01  20 01 0D B8 00 00 00 00 |........ .......|
+00000020  00 00 00 00 00 00 00 02  00 00 00 00 00 00       |..............|
+```
+
+- `60 00 00 00 00 00 3B 40` = IPv6 version 6, Traffic Class 0, Flow Label 0, Payload Length 0, Next Header 59 and Hop Limit 64.
+- `3B` = 59 = No Next Header, so the IPv6 packet ends after the 40-byte base header.
+- The source is `2001:db8::1` and the destination is `2001:db8::2`.
+- Bytes `0x28`-`0x2D` are 6 zero padding octets. They bring the Ethernet data field to exactly 46 octets under RFC 2464.
+- The padding is Ethernet-only: IPv6 Payload Length remains 0, the padding is not IPv6 payload, and receivers discard it. RFC 894 does not apply because that specification covers IPv4 only.
+- This is a synthetic PDU that is valid IPv6 but very unlikely in ordinary traffic. It is useful for parser tests and for raising awareness of unusual or deliberately confusing traffic: naive tools may assume an upper-layer header or mistake the padding for payload.
+- The gallery preview and Copy include the 46-octet Ethernet data field, while **Open in builder** loads only the 40-byte IPv6 packet.
 
 ---
 

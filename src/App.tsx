@@ -12,7 +12,7 @@ import { Ipv4Pdu } from './core/ipv4';
 import { Ipv6Pdu } from './core/ipv6';
 import { parseIpv6ExtensionChain } from './core/ipv6Extensions';
 import { parseHexBytes } from './core/fields';
-import type { PduGalleryCase } from './core/pduGallery';
+import { getPduGalleryEthernetInfo, type PduGalleryCase } from './core/pduGallery';
 import {
   createSavedPdu,
   loadSavedPdus,
@@ -224,9 +224,13 @@ export default function App() {
     }
 
     setLoadedSavedId(null);
+    const paddingNote =
+      pduCase.linkPadding !== undefined && pduCase.linkPadding.length > 0
+        ? ` ${getPduGalleryEthernetInfo(pduCase).rfc}'s ${pduCase.linkPadding.length} Ethernet padding octets are link-layer only and are not loaded into the builder.`
+        : '';
     setImportStatus({
       tone: 'success',
-      message: `Loaded "${pduCase.name}" (${pduCase.bytes.length} bytes) from the PDU gallery into the IPv${result.version} builder.`,
+      message: `Loaded "${pduCase.name}" (${pduCase.bytes.length} bytes) from the PDU gallery into the IPv${result.version} builder.${paddingNote}`,
     });
     scrollToBuilder(result.version);
   }

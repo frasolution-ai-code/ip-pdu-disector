@@ -17,7 +17,11 @@ import {
   bytesToHexStream,
   bytesToJavaArrayString,
 } from '../src/core/hex.ts';
-import { PDU_GALLERY_CASES } from '../src/core/pduGallery.ts';
+import {
+  ETHERNET_MIN_DATA_FIELD_BYTES,
+  getPduGalleryEthernetInfo,
+  PDU_GALLERY_CASES,
+} from '../src/core/pduGallery.ts';
 import {
   bytesToSavedHex,
   createSavedPdu,
@@ -488,6 +492,99 @@ test('PDU gallery cases are unique, complete and parse with their IP version', (
       assert.doesNotThrow(() => parseIpv6ExtensionChain(pduCase.bytes), pduCase.id);
     }
   }
+});
+
+test('PDU gallery documents RFC 894 or RFC 2464 Ethernet framing for every case', () => {
+  const ipv4Cases = PDU_GALLERY_CASES.filter((pduCase) => pduCase.family === 'ipv4');
+  const ipv6Cases = PDU_GALLERY_CASES.filter((pduCase) => pduCase.family === 'ipv6');
+
+  assert.equal(ipv4Cases.length, 8);
+  assert.equal(ipv6Cases.length, 18);
+
+  for (const pduCase of PDU_GALLERY_CASES) {
+    const info = getPduGalleryEthernetInfo(pduCase);
+    const expectedPadding = Math.max(
+      0,
+      ETHERNET_MIN_DATA_FIELD_BYTES - pduCase.bytes.length,
+    );
+
+    assert.equal(info.minimumDataBytes, ETHERNET_MIN_DATA_FIELD_BYTES, pduCase.id);
+    assert.equal(info.paddingBytes, expectedPadding, pduCase.id);
+    assert.ok(info.note.length > 40, pduCase.id);
+
+    if (pduCase.family === 'ipv4') {
+      assert.equal(info.rfc, 'RFC 894', pduCase.id);
+      assert.equal(info.etherType, 0x0800, pduCase.id);
+      assert.equal(info.etherTypeLabel, '0x0800', pduCase.id);
+      assert.match(info.note, /RFC 894/, pduCase.id);
+    } else {
+      assert.equal(info.rfc, 'RFC 2464', pduCase.id);
+      assert.equal(info.etherType, 0x86dd, pduCase.id);
+      assert.equal(info.etherTypeLabel, '0x86DD', pduCase.id);
+      assert.match(info.note, /RFC 894 applies to IPv4 only/, pduCase.id);
+      assert.match(info.note, /RFC 2464/, pduCase.id);
+    }
+  }
+});
+
+test('PDU gallery includes an IPv4 case padded to the 46-octet Ethernet minimum', () => {
+  const padded = PDU_GALLERY_CASES.find(
+    (pduCase) => pduCase.id === 'ipv4-ethernet-padding',
+  );
+  assert.ok(padded);
+  assert.equal(padded.family, 'ipv4');
+  assert.equal(padded.invalidByDesign, undefined);
+  assert.equal(padded.bytes.length, IPV4_MIN_HEADER_BYTES);
+  assert.equal(padded.linkPadding?.length, 26);
+  assert.ok(padded.linkPadding?.every((byte) => byte === 0));
+
+  const info = getPduGalleryEthernetInfo(padded);
+  assert.equal(info.rfc, 'RFC 894');
+  assert.equal(info.paddingBytes, 26);
+  assert.equal(info.shownPaddingBytes, 26);
+  assert.equal(info.dataField.length, ETHERNET_MIN_DATA_FIELD_BYTES);
+  assert.deepEqual([...info.dataField.slice(0, IPV4_MIN_HEADER_BYTES)], [...padded.bytes]);
+  assert.ok(info.dataField.slice(IPV4_MIN_HEADER_BYTES).every((byte) => byte === 0));
+  assert.match(info.note, /26 zero octets/);
+
+  const parsed = Ipv4Pdu.fromByteArray(padded.bytes);
+  assert.equal(parsed.totalLength, 20);
+  assert.equal(parsed.payload.length, 0);
+  assert.equal(verifyIpv4HeaderChecksum(padded.bytes), true);
+  assert.deepEqual([...padded.bytes.slice(2, 4)], [0x00, 0x14]);
+});
+
+test('PDU gallery includes a padded synthetic IPv6 No Next Header case', () => {
+  const padded = PDU_GALLERY_CASES.find(
+    (pduCase) => pduCase.id === 'ipv6-ethernet-padding',
+  );
+  assert.ok(padded);
+  assert.equal(padded.family, 'ipv6');
+  assert.equal(padded.invalidByDesign, undefined);
+  assert.equal(padded.bytes.length, IPV6_HEADER_BYTES);
+  assert.equal(padded.linkPadding?.length, 6);
+  assert.ok(padded.linkPadding?.every((byte) => byte === 0));
+
+  const info = getPduGalleryEthernetInfo(padded);
+  assert.equal(info.rfc, 'RFC 2464');
+  assert.equal(info.etherType, 0x86dd);
+  assert.equal(info.paddingBytes, 6);
+  assert.equal(info.shownPaddingBytes, 6);
+  assert.equal(info.dataField.length, ETHERNET_MIN_DATA_FIELD_BYTES);
+  assert.deepEqual([...info.dataField.slice(0, IPV6_HEADER_BYTES)], [...padded.bytes]);
+  assert.ok(info.dataField.slice(IPV6_HEADER_BYTES).every((byte) => byte === 0));
+  assert.match(info.note, /Next Header 59/);
+  assert.match(info.note, /synthetic/);
+  assert.match(info.note, /padding, not IPv6 payload/);
+
+  const parsed = Ipv6Pdu.fromByteArray(padded.bytes);
+  assert.equal(parsed.nextHeader, 59);
+  assert.equal(parsed.payloadLength, 0);
+  assert.equal(parsed.payload.length, 0);
+  const chain = parseIpv6ExtensionChain(padded.bytes);
+  assert.deepEqual(chain.extensions, []);
+  assert.equal(chain.finalNextHeader, 59);
+  assert.equal(chain.payloadOffset, 40);
 });
 
 test('PDU gallery jumbogram cases carry RFC 2675 framing', () => {
