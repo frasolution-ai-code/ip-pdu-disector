@@ -55,7 +55,7 @@ export function bytesToJavaArrayString(bytes: Uint8Array, bytesPerLine = 12): st
   for (let offset = 0; offset < bytes.length; offset += bytesPerLine) {
     const chunk = Array.from(
       bytes.subarray(offset, offset + bytesPerLine),
-      (byte) => `0x${byteToHex(byte)}`,
+      (byte) => `(byte) 0x${byteToHex(byte)}`,
     );
     lines.push(`    ${chunk.join(', ')}`);
   }
