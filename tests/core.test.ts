@@ -459,7 +459,7 @@ test('hex utilities render stream, dump and Java array', () => {
   assert.match(bytesToHexDump(bytes), /^00000000 {2}45 00 00 31 41 42 +\|E\.\.1AB\|$/);
   assert.equal(
     bytesToJavaArrayString(new Uint8Array([0x45, 0x00])),
-    'byte[] pdu = {\n    0x45, 0x00\n};',
+    'byte[] pdu = {\n    (byte) 0x45, (byte) 0x00\n};',
   );
   assert.equal(bytesToJavaArrayString(new Uint8Array(0)), 'byte[] pdu = {};');
 });
